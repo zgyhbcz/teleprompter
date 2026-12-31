@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.IO.Compression;
@@ -94,6 +95,30 @@ namespace TiCi
         public Font Font;
         public List<Block> Blocks = new List<Block>();
 
+        /* ---- 行位图缓存 ----------------------------------------------
+           GDI+ 的 DrawString 是纯 CPU 光栅化，没有 GPU 加速。
+           大字号中文逐帧全量重画，在低端 CPU（如双核 i5-4200U）上是
+           掉帧卡顿的主因。这里把每行文字渲染成一张小位图，只渲染一次；
+           滚动时每帧只对这些小位图做贴图（DrawImage），新进入视野的行
+           才触发一次 DrawString。
+           输出窗口与预览区共用同一个 TextLayout，因此也共用这份缓存，
+           原来"每帧把全文画两遍"变成"每帧贴几十张小图"。
+           缓存有内存上限（64MB），按最近使用淘汰，跳转/长稿都安全。 */
+        Dictionary<long, Bitmap> strips = new Dictionary<long, Bitmap>();
+        Dictionary<long, int> stripSeen = new Dictionary<long, int>();
+        long stripBytes = 0;
+        Color cacheFg = Color.FromArgb(0, 0, 0, 0);
+        SolidBrush brushCache;
+        StringFormat sfCache;
+        int paintNo = 0;
+        const long MaxStripBytes = 64L * 1024 * 1024;
+        const int StripPadX = 6;      // 左右余量：字形侧边距 + 抗锯齿边缘
+        int StripPadTop = 4;          // 上下余量：紧凑行距时字形盒可超出行槽，避免裁切
+        /* 测量用的小画布：GetStrip 里按文字实际墨迹宽度分配位图，
+           短行不浪费贴图面积（整栏宽位图的透明部分照样要参与混合） */
+        static Bitmap measureBmp = new Bitmap(8, 8);
+        static Graphics measureGr = Graphics.FromImage(measureBmp);
+
         public int MaxY { get { return Math.Max(0, Total - ViewH); } }
         public int X0 { get { return (ViewW - ColW) / 2; } }
         public float LineDY { get { return (LineH - Font.Height) / 2f; } }
@@ -116,6 +141,9 @@ namespace TiCi
             L.Font = new Font("Microsoft YaHei", (float)s.FontSize,
                               s.Bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
             L.LineH = (int)Math.Round(s.FontSize * s.LineSpacing);
+            int vpad = (L.Font.Height - L.LineH) / 2;
+            if (vpad < 0) vpad = 0;
+            L.StripPadTop = vpad + 2;
             L.PadTop = (int)(L.ViewH * 0.42);
             L.PadBottom = (int)(L.ViewH * 0.55);   // 结尾停在导播线附近，不会滚成白板
 
@@ -202,28 +230,107 @@ namespace TiCi
             return lines;
         }
 
+        void EnsureBrushFormat()
+        {
+            if (sfCache == null) sfCache = MakeFormat();
+            if (brushCache == null || brushCache.Color.ToArgb() != cacheFg.ToArgb())
+            {
+                if (brushCache != null) brushCache.Dispose();
+                brushCache = new SolidBrush(cacheFg);
+            }
+        }
+
+        /* 取某行的缓存位图；没有则现场渲染一次（每行整个生命周期只画一次） */
+        Bitmap GetStrip(long key, string text)
+        {
+            Bitmap b;
+            if (strips.TryGetValue(key, out b)) { stripSeen[key] = paintNo; return b; }
+
+            EnsureBrushFormat();
+            int inkW = 0;
+            if (text.Length > 0)
+                inkW = (int)Math.Ceiling(measureGr.MeasureString(
+                    text, Font, new SizeF(1000000f, 1000000f), sfCache).Width);
+            if (inkW > ColW) inkW = ColW;
+
+            int w = inkW + StripPadX * 2;
+            int h = LineH + StripPadTop * 2;
+            // 必须用直通 alpha（Argb）：GDI+ 的 DrawString 写入预乘 alpha
+            // 表面（PArgb）时颜色通道会被二次预乘，白字合成后变暗发灰
+            b = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                // AntiAlias（无网格对齐）在大字号下与 AntiAliasGridFit 观感几乎一致，
+                // 但渲染成本低不少；且字形抗锯齿每行只算一次，滚动画面更稳定不闪烁
+                g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                g.SmoothingMode = SmoothingMode.None;
+                g.DrawString(text, Font, brushCache, new PointF(StripPadX, StripPadTop + LineDY), sfCache);
+            }
+            strips[key] = b;
+            stripSeen[key] = paintNo;
+            stripBytes += (long)w * h * 4;
+            return b;
+        }
+
+        void RemoveStrip(long key)
+        {
+            Bitmap b;
+            if (strips.TryGetValue(key, out b))
+            {
+                stripBytes -= (long)b.Width * b.Height * 4;
+                b.Dispose();
+                strips.Remove(key);
+            }
+            stripSeen.Remove(key);
+        }
+
+        void ClearStrips()
+        {
+            foreach (KeyValuePair<long, Bitmap> kv in strips) kv.Value.Dispose();
+            strips.Clear();
+            stripSeen.Clear();
+            stripBytes = 0;
+        }
+
+        /* 缓存超过内存预算时，从最久未使用的行开始淘汰（Home/End 跳转等场景兜底） */
+        void TrimStrips()
+        {
+            while (stripBytes > MaxStripBytes && strips.Count > 0)
+            {
+                long oldestKey = -1;
+                int oldest = int.MaxValue;
+                foreach (KeyValuePair<long, int> kv in stripSeen)
+                    if (kv.Value < oldest) { oldest = kv.Value; oldestKey = kv.Key; }
+                if (oldestKey < 0) break;
+                RemoveStrip(oldestKey);
+            }
+        }
+
         public void Paint(Graphics g, double scrollY, Color fg)
         {
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            g.SmoothingMode = SmoothingMode.None;
-            float dy = LineDY;
-            using (SolidBrush br = new SolidBrush(fg))
-            using (StringFormat sf = MakeFormat())
+            if (fg.ToArgb() != cacheFg.ToArgb()) { ClearStrips(); cacheFg = fg; }
+            paintNo++;
+            EnsureBrushFormat();
+            // 插值/像素对齐模式由调用方窗口设置（见 OutputForm / PreviewPanel）：
+            // 行位图是透明底上的文字，PixelOffsetMode.Half 会让采样恒定偏移
+            // 半像素，把字形与周边透明像素混合，白字整体变暗，务必用 Default
+            double top = scrollY - 80;
+            double bottom = scrollY + ViewH + 80;
+            for (int bi = 0; bi < Blocks.Count; bi++)
             {
-                double top = scrollY - 80;
-                double bottom = scrollY + ViewH + 80;
-                foreach (Block b in Blocks)
+                Block b = Blocks[bi];
+                if (b.Y + b.H < top) continue;
+                if (b.Y > bottom) break;
+                long bBase = (long)bi << 32;
+                for (int i = 0; i < b.Lines.Count; i++)
                 {
-                    if (b.Y + b.H < top) continue;
-                    if (b.Y > bottom) break;
-                    for (int i = 0; i < b.Lines.Count; i++)
-                    {
-                        float yy = (float)(b.Y + i * LineH - scrollY + dy);
-                        if (yy > ViewH + 60 || yy < -LineH - 60) continue;
-                        g.DrawString(b.Lines[i], Font, br, new PointF(X0, yy), sf);
-                    }
+                    float yy = (float)(b.Y + i * LineH - scrollY);
+                    if (yy > ViewH + 60 || yy < -LineH - 60) continue;
+                    Bitmap s = GetStrip(bBase | (uint)i, b.Lines[i]);
+                    g.DrawImage(s, X0 - StripPadX, yy - StripPadTop);
                 }
             }
+            TrimStrips();
         }
     }
 
@@ -326,6 +433,13 @@ namespace TiCi
         Timer tick;
         Stopwatch sw = new Stopwatch();
         double lastSec = 0;
+        int tickNo = 0;
+        public int TickCount = 0;      // 自检诊断用
+        public double TickDtSum = 0;   // 自检诊断用：播放期间 dt 累计
+        public double OutPaintMs = 0;  // 自检诊断用：副屏绘制累计
+        public double PrevPaintMs = 0; // 自检诊断用：预览绘制累计
+        public int OutPaints = 0;
+        public int PrevPaints = 0;
 
         public Screen TargetScreen()
         {
@@ -388,20 +502,24 @@ namespace TiCi
 
         void OnTick(object sender, EventArgs e)
         {
+            TickCount++;
             if (!S.Playing) return;
             double now = sw.Elapsed.TotalSeconds;
             double dt = now - lastSec;
             lastSec = now;
             if (dt <= 0 || dt > 0.5 || Lay == null) return;
+            TickDtSum += dt;
             double pxPerSec = S.Speed * S.FontSize * 1.8;
             S.Y += pxPerSec * dt;
             if (S.Y >= Lay.MaxY) { S.Y = Lay.MaxY; Pause(); }
             if (Out != null && !Out.IsDisposed) Out.Invalidate();
-            if (Main != null && !Main.IsDisposed) Main.TickRefresh();
+            // 预览只是缩略图，隔帧刷新（~33fps）肉眼无感，但能给副屏让出算力
+            if (Main != null && !Main.IsDisposed) Main.TickRefresh((++tickNo & 1) == 0);
         }
 
         public void Play()
         {
+            if (Main != null && !Main.IsDisposed) Main.FlushPendingApply();
             if (Lay == null || Lay.MaxY <= 0) return;
             if (S.Y >= Lay.MaxY) S.Y = 0;
             S.Playing = true;
@@ -420,6 +538,7 @@ namespace TiCi
 
         public void Nudge(double px)
         {
+            if (Main != null && !Main.IsDisposed) Main.FlushPendingApply();
             if (Lay == null) return;
             Pause();
             S.Y = Math.Max(0, Math.Min(Lay.MaxY, S.Y + px));
@@ -449,6 +568,39 @@ namespace TiCi
             if (Out == null || Out.IsDisposed) Out = new OutputForm(this);
             Out.ShowOnScreen(TargetScreen());
             Main.RefreshUi();
+        }
+
+        public double swElapsed() { return sw.Elapsed.TotalSeconds; }
+
+        double paintOutAvg = 0;
+        double paintPrevAvg = 0;
+
+        /* 每次绘制上报耗时，用于自适应节奏：当单帧绘制负担超过定时器
+           间隔时，放宽间隔到"绘制耗时 + 余量"，避免消息队列饱和。
+           队列饱和的后果：WM_PAINT 一直排在队列里，预览等低优先级
+           重绘永远轮不上，界面逐步滞后 —— 这正是低端机上"越播越卡"的
+           机制。节奏放宽后滚动速度仍由 dt 精确驱动，不受影响。 */
+        public void NoteOutPaint(double ms)
+        {
+            OutPaintMs += ms; OutPaints++;
+            paintOutAvg = (paintOutAvg <= 0) ? ms : paintOutAvg * 0.8 + ms * 0.2;
+            AdaptTick();
+        }
+
+        public void NotePrevPaint(double ms)
+        {
+            PrevPaintMs += ms; PrevPaints++;
+            paintPrevAvg = (paintPrevAvg <= 0) ? ms : paintPrevAvg * 0.8 + ms * 0.2;
+            AdaptTick();
+        }
+
+        void AdaptTick()
+        {
+            if (tick == null) return;
+            double perTick = paintOutAvg + paintPrevAvg * 0.5;   // 预览隔帧刷新
+            int want = 15;
+            if (perTick > 12) want = (int)Math.Min(66, perTick + 6);
+            if (Math.Abs(tick.Interval - want) > 2) tick.Interval = want;
         }
 
         public string DataPath()
@@ -538,8 +690,6 @@ namespace TiCi
     class OutputForm : Form
     {
         App app;
-        Bitmap buf;
-        int bw, bh;
 
         public OutputForm(App a)
         {
@@ -571,37 +721,37 @@ namespace TiCi
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            Stopwatch pw = Stopwatch.StartNew();
             if (app.Lay == null) return;
             int w = ClientSize.Width, h = ClientSize.Height;
-            if (w <= 0 || h <= 0) return;
-
-            if (buf == null || bw != w || bh != h)
-            {
-                if (buf != null) buf.Dispose();
-                buf = new Bitmap(w, h);
-                bw = w; bh = h;
-            }
-
-            using (Graphics g = Graphics.FromImage(buf))
-            {
-                g.Clear(app.S.Bg);
-                app.Lay.Paint(g, app.S.Y, app.S.Fg);
-            }
+            if (w <= 0 || h <= 0) { app.NoteOutPaint(pw.Elapsed.TotalMilliseconds); return; }
 
             Graphics gx = e.Graphics;
+            gx.Clear(app.S.Bg);
+
+            // 行位图缓存在 TextLayout 里，这里只是贴图。镜像/缩放对
+            // DrawImage 是安全的（不安全的只有 DrawString 文本，
+            // 旧版本因此要先渲一张大图再变换，低端机上白白多一整帧开销）。
+            // 插值用 NearestNeighbor：实测分数坐标下的 Bilinear 重采样
+            // 是 GDI+ 慢速路径（每条 ~1.5ms），NN 快 4 倍；文字的亚像素
+            // 内容相位由整像素步进近似，滚动观感不受影响。
+            // 像素对齐必须 Default：Half 的恒定半像素偏移会把透明底
+            // 行位图上的白字采样变暗。
+            gx.InterpolationMode = InterpolationMode.NearestNeighbor;
+            gx.PixelOffsetMode = PixelOffsetMode.Default;
             bool fh = app.S.MirrorH, fv = app.S.MirrorV;
-            Matrix old = gx.Transform;
+            GraphicsState old = null;
             if (fh || fv)
             {
+                old = gx.Save();
                 gx.TranslateTransform(fh ? w : 0, fv ? h : 0);
                 gx.ScaleTransform(fh ? -1 : 1, fv ? -1 : 1);
             }
-            gx.InterpolationMode = InterpolationMode.NearestNeighbor;
-            gx.PixelOffsetMode = PixelOffsetMode.Half;
-            gx.DrawImageUnscaled(buf, 0, 0);
-            gx.Transform = old;
+            app.Lay.Paint(gx, app.S.Y, app.S.Fg);
+            if (old != null) gx.Restore(old);
 
             if (app.S.Guide) DrawGuide(gx, w, h);
+            app.NoteOutPaint(pw.Elapsed.TotalMilliseconds);
         }
 
         void DrawGuide(Graphics g, int w, int h)

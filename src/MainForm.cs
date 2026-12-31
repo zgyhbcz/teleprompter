@@ -187,37 +187,42 @@ namespace TiCi
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            if (editing) return;
+            System.Diagnostics.Stopwatch pw = System.Diagnostics.Stopwatch.StartNew();
+            if (editing) { app.NotePrevPaint(pw.Elapsed.TotalMilliseconds); return; }
             Graphics g = e.Graphics;
             g.Clear(C_FRAME_OUT);
 
             TextLayout L = app.Lay;
             if (L == null || ClientSize.Width < 40 || ClientSize.Height < 40) return;
 
-            // 先按副屏 1:1 渲染成一帧位图（与输出窗口同一套绘制），再缩放着色。
-            // 不能让文字直接走 GDI+ 的缩放/镜像变换 —— 那样会整片画不出来或错位。
-            EnsureFrame(L.ViewW, L.ViewH);
-            using (Graphics gf = Graphics.FromImage(frame))
-            {
-                gf.Clear(app.S.Bg);
-                L.Paint(gf, app.S.Y, app.S.Fg);
-            }
-
+            // 预览不再先渲一张 1:1 副屏大图再缩放（低端机每帧两次全文渲染的根源）。
+            // 文字行在 TextLayout 里已缓存为位图，这里按比例直接贴图即可。
+            // 缩放/镜像对 DrawImage 是安全的；不安全的只有 DrawString 文本，
+            // 旧版本正是因为这个限制才绕道"大图再缩放"。
             float s = Math.Min(1f, (float)ClientSize.Width / L.ViewW);
             float dw = L.ViewW * s;
             float dh = L.ViewH * s;
             float dx = (ClientSize.Width - dw) / 2f;
             float dy = (ClientSize.Height - dh) / 2f;   // 负数=上下裁切，只显示中间带
 
+            // 先铺主题底色（旧版是把底色 Clear 进大图再贴过来，直接贴行位图后必须自己补）
+            using (SolidBrush bg = new SolidBrush(app.S.Bg))
+                g.FillRectangle(bg, dx, dy, dw, dh);
+
+            // 等比 1:1 时用 NearestNeighbor（快速路径）；缩小时用高质量
+            // 双线性缩小。像素对齐必须 Default：Half 的恒定半像素偏移
+            // 会把透明底行位图上的白字采样变暗
             g.InterpolationMode = (Math.Abs(s - 1f) < 0.001f)
                 ? InterpolationMode.NearestNeighbor
                 : InterpolationMode.HighQualityBilinear;
-            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.PixelOffsetMode = PixelOffsetMode.Default;
 
             GraphicsState st = g.Save();
-            if (app.S.MirrorH) { g.TranslateTransform(ClientSize.Width, 0); g.ScaleTransform(-1, 1); }
-            if (app.S.MirrorV) { g.TranslateTransform(0, ClientSize.Height); g.ScaleTransform(1, -1); }
-            g.DrawImage(frame, dx, dy, dw, dh);
+            g.TranslateTransform(dx, dy);
+            g.ScaleTransform(s, s);
+            if (app.S.MirrorH) { g.TranslateTransform(L.ViewW, 0); g.ScaleTransform(-1, 1); }
+            if (app.S.MirrorV) { g.TranslateTransform(0, L.ViewH); g.ScaleTransform(1, -1); }
+            L.Paint(g, app.S.Y, app.S.Fg);
             g.Restore(st);
 
             // 导播线（与副屏同位置，不参与镜像）
@@ -234,6 +239,8 @@ namespace TiCi
             using (Pen p = new Pen(C_BORDER, 1))
                 g.DrawRectangle(p, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
 
+            app.NotePrevPaint(pw.Elapsed.TotalMilliseconds);
+
             // 空闲悬停提示
             if (!app.S.Playing && hover)
             {
@@ -248,24 +255,6 @@ namespace TiCi
                     g.DrawString(tip, f, b, r.X + 6, r.Y + 2);
                 }
             }
-        }
-
-        Bitmap frame;
-        int fw, fh;
-
-        void EnsureFrame(int w, int h)
-        {
-            w = Math.Max(2, w); h = Math.Max(2, h);
-            if (frame != null && fw == w && fh == h) return;
-            if (frame != null) { frame.Dispose(); frame = null; }
-            frame = new Bitmap(w, h);
-            fw = w; fh = h;
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing && frame != null) { frame.Dispose(); frame = null; }
-            base.Dispose(disposing);
         }
     }
 
@@ -588,13 +577,53 @@ namespace TiCi
         public Button BtnMirrorH { get { return chkMirrorH; } }
 
         /* ---------- 刷新 ---------- */
-        public void TickRefresh()
+        public void TickRefresh(bool withPreview = true)
         {
             if (IsDisposed) return;
             if (prog != null && app.Lay != null)
                 prog.Pct = app.Lay.MaxY > 0 ? app.S.Y / app.Lay.MaxY : 0;
             if (prog != null) prog.Invalidate();
-            if (preview != null && !preview.Editing) preview.Invalidate();
+            if (withPreview && preview != null && !preview.Editing) preview.Invalidate();
+        }
+
+        /* ---------- 滑杆防抖 ----------
+           拖动字号/宽度/行距时 ValueChanged 会连续触发几十次，
+           每次都全文重排 + 写盘会把低端机 UI 卡死。
+           参数与数值标签立即生效，重排与写盘合并到 150ms 后执行；
+           播放/微调/自检截图前会先 Flush，行为与即时重排一致。 */
+        Timer applyTimer;
+        bool applyPending;
+        bool applyRebuild;
+
+        void ScheduleApply(bool needRebuild)
+        {
+            if (needRebuild) applyRebuild = true;
+            applyPending = true;
+            if (applyTimer == null)
+            {
+                applyTimer = new Timer();
+                applyTimer.Interval = 150;
+                applyTimer.Tick += delegate
+                {
+                    applyTimer.Stop();
+                    FlushPendingApply();
+                };
+            }
+            applyTimer.Stop();
+            applyTimer.Start();
+        }
+
+        public void FlushPendingApply()
+        {
+            if (!applyPending) return;
+            applyPending = false;
+            if (applyTimer != null) applyTimer.Stop();
+            if (applyRebuild)
+            {
+                applyRebuild = false;
+                app.Rebuild();
+            }
+            app.SaveData();
         }
 
         public void RefreshUi()
@@ -721,7 +750,7 @@ namespace TiCi
             if (suppress) return;
             app.S.Speed = trkSpeed.Value / 10.0;
             lblSpeedV.Text = app.S.Speed.ToString("0.0") + "×";
-            app.SaveData();
+            ScheduleApply(false);
         }
 
         void OnFont(object s, EventArgs e)
@@ -729,7 +758,7 @@ namespace TiCi
             if (suppress) return;
             app.S.FontSize = trkFont.Value;
             lblFontV.Text = app.S.FontSize.ToString();
-            app.Rebuild(); app.SaveData();
+            ScheduleApply(true);
         }
 
         void OnWidth(object s, EventArgs e)
@@ -737,7 +766,7 @@ namespace TiCi
             if (suppress) return;
             app.S.WidthPct = trkWidth.Value;
             lblWidthV.Text = app.S.WidthPct + "%";
-            app.Rebuild(); app.SaveData();
+            ScheduleApply(true);
         }
 
         void OnLh(object s, EventArgs e)
@@ -745,7 +774,7 @@ namespace TiCi
             if (suppress) return;
             app.S.LineSpacing = trkLh.Value / 10.0;
             lblLhV.Text = app.S.LineSpacing.ToString("0.0");
-            app.Rebuild(); app.SaveData();
+            ScheduleApply(true);
         }
 
         void OnBold(object s, EventArgs e)
@@ -885,6 +914,7 @@ namespace TiCi
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             base.OnFormClosed(e);
+            if (applyTimer != null) { applyTimer.Stop(); applyTimer.Dispose(); applyTimer = null; }
             app.SaveData();
             Application.ExitThread();
         }

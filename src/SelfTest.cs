@@ -171,6 +171,7 @@ namespace TiCi
 
         static void Snap(MainForm m, StringBuilder log, ref int step, string outDir, string op)
         {
+            m.FlushPendingApply();   // 滑杆防抖下，截图前先确保重排已生效
             int n = ++step;
             Control pv = m.PreviewCtl;
             int pw = pv.Width, ph = pv.Height;
@@ -234,9 +235,15 @@ namespace TiCi
                     log.AppendLine("output window captured");
                 }
 
+                double swBeforePlay = app.swElapsed();
                 bool k1 = app.Main.HandleKey(Keys.Space);
                 Pump(250);
                 log.AppendLine("key space handled=" + k1 + " playing=" + app.S.Playing + " y=" + (int)app.S.Y);
+                log.AppendLine(string.Format(
+                    "diag: speed={0} font={1} ticks={2} dtSum={3:F3}s sw={4:F3}s playWall={5:F3}s yF={6:F1} outPaint={7:F1}ms/{8} prevPaint={9:F1}ms/{10}",
+                    app.S.Speed, app.S.FontSize, app.TickCount, app.TickDtSum, app.swElapsed(),
+                    app.swElapsed() - swBeforePlay, app.S.Y,
+                    app.OutPaintMs, app.OutPaints, app.PrevPaintMs, app.PrevPaints));
                 app.Main.HandleKey(Keys.Space);
                 log.AppendLine("paused playing=" + app.S.Playing);
 

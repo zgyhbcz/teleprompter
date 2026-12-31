@@ -27,6 +27,10 @@ A small teleprompter for live recording, conferences and classrooms:
 The whole app is a **59 KB single executable**. No runtime to install, no
 network access, no registry writes — copy it to a USB stick and double-click.
 
+Text lines are rasterized once into small cached bitmaps and blitted while
+scrolling (with adaptive frame pacing), so even low-end CPUs such as a
+dual-core i5-4200U scroll smoothly.
+
 ![Main window](docs/screenshots/main.png)
 
 ## Requirements
